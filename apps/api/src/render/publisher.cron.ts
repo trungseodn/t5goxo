@@ -590,7 +590,7 @@ export class ZTTeamPublisherCron {
         }
 
         const warnMsg = isAccountRestricted
-          ? `[CIRCUIT BREAKER] Tài khoản Facebook ${page.fb_account?.name || page.fb_account_id} / Page ${page.name} bị Meta tạm khóa tính năng (Code 368: Subcode 1404112). Kích hoạt Circuit Breaker tạm ngưng auto-publish để bảo vệ BM.`
+          ? `[CIRCUIT BREAKER] Tài khoản Facebook ${page.fb_account?.name || page.fb_account_id} / Page ${page.name} bị Meta tạm khóa tính năng (Code 368: Subcode ${(extractedError.match(/Subcode (\d+)/) || [])[1] || '?'}). Kích hoạt Circuit Breaker tạm ngưng auto-publish để bảo vệ BM.`
           : `[CIRCUIT BREAKER] Page ${page.name} kích hoạt bảo vệ do Facebook yêu cầu xác nhận danh tính (Subcode 4854002). Tạm ngưng auto-publish.`;
 
         this.logger.warn(warnMsg);
@@ -615,7 +615,7 @@ export class ZTTeamPublisherCron {
             status: 'FAILED',
             post_retry_count: currentRetries,
             error_log: isAccountRestricted
-              ? `[CIRCUIT BREAKER] Facebook tạm khóa tài khoản (Code 368 / Subcode 1404112): ${extractedError}`
+              ? `[CIRCUIT BREAKER] Facebook tạm khóa tài khoản (Code 368 / Subcode ${(extractedError.match(/Subcode (\d+)/) || [])[1] || '?'}): ${extractedError}`
               : isIdentityCheckpoint
               ? `[CIRCUIT BREAKER] Facebook yêu cầu Quản trị viên mở điện thoại xác minh danh tính (Subcode 4854002): ${extractedError}`
               : `Lỗi đăng bài sau 3 lần thử: ${extractedError}`,
@@ -824,7 +824,7 @@ export class ZTTeamPublisherCron {
         }
 
         const warnMsg = isAccountRestricted
-          ? `[CIRCUIT BREAKER] Tài khoản Facebook ${page.fb_account?.name || page.fb_account_id} / Page ${page.name} bị Meta tạm khóa tính năng (Code 368: Subcode 1404112). Kích hoạt Circuit Breaker tạm ngưng auto-publish để bảo vệ BM.`
+          ? `[CIRCUIT BREAKER] Tài khoản Facebook ${page.fb_account?.name || page.fb_account_id} / Page ${page.name} bị Meta tạm khóa tính năng (Code 368: Subcode ${(extractedError.match(/Subcode (\d+)/) || [])[1] || '?'}). Kích hoạt Circuit Breaker tạm ngưng auto-publish để bảo vệ BM.`
           : `[CIRCUIT BREAKER] Page ${page.name} kích hoạt bảo vệ do Facebook yêu cầu xác nhận danh tính (Subcode 4854002). Tạm ngưng auto-publish.`;
 
         this.logger.warn(warnMsg);
@@ -849,7 +849,7 @@ export class ZTTeamPublisherCron {
             status: 'FAILED',
             post_retry_count: currentRetries,
             error_log: isAccountRestricted
-              ? `[CIRCUIT BREAKER] Facebook tạm khóa tài khoản (Code 368 / Subcode 1404112): ${extractedError}`
+              ? `[CIRCUIT BREAKER] Facebook tạm khóa tài khoản (Code 368 / Subcode ${(extractedError.match(/Subcode (\d+)/) || [])[1] || '?'}): ${extractedError}`
               : isIdentityCheckpoint
               ? `[CIRCUIT BREAKER] Facebook yêu cầu Quản trị viên mở điện thoại xác minh danh tính (Subcode 4854002): ${extractedError}`
               : `Lỗi đăng ảnh sau 3 lần thử: ${extractedError}`

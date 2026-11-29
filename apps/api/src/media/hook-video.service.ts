@@ -279,9 +279,70 @@ export class ZTTeamHookVideoService {
   ) { }
 
   /**
+   * ZTTeam Render Limiter: giới hạn số video render đồng thời trên toàn hệ thống.
+   * Trước đây nút "Thử lại video lỗi" + crawler gọi render kiểu fire-and-forget, mở ~30 Chrome cùng lúc
+   * trên VPS 4 CPU (load 134) => toàn bộ timeout và lại FAILED (sự cố 29/11/2026).
+   */
+  private static readonly ztteam_maxConcurrentRenders = Math.max(1, parseInt(process.env.HOOK_RENDER_CONCURRENCY || '2', 10) || 2);
+  private static ztteam_activeRenders = 0;
+  private static ztteam_renderWaiters: Array<() => void> = [];
+  /** Tránh render trùng cùng 1 bài khi đang chờ/đang chạy */
+  private static ztteam_inFlight = new Map<string, Promise<{ success: boolean; videoUrl?: string; error?: string }>>();
+
+  private async ztteam_acquireRenderSlot(): Promise<void> {
+    if (ZTTeamHookVideoService.ztteam_activeRenders < ZTTeamHookVideoService.ztteam_maxConcurrentRenders) {
+      ZTTeamHookVideoService.ztteam_activeRenders++;
+      return;
+    }
+    await new Promise<void>(resolve => ZTTeamHookVideoService.ztteam_renderWaiters.push(resolve));
+  }
+
+  private ztteam_releaseRenderSlot(): void {
+    const next = ZTTeamHookVideoService.ztteam_renderWaiters.shift();
+    if (next) {
+      /** Chuyển slot trực tiếp cho tác vụ đang chờ (activeRenders giữ nguyên) */
+      next();
+    } else {
+      ZTTeamHookVideoService.ztteam_activeRenders--;
+    }
+  }
+
+  /**
    * ZTTeam: Render video Reel 10s siêu sắc nét từ hình ảnh Hook hoặc Text Story kính mờ Frosted Glass
+   * (được xếp hàng qua Render Limiter)
    */
   async ztteam_renderHookVideo(
+    imageId: string,
+    options?: { bgmFilename?: string; forceRegenHook?: boolean; videoEngine?: string }
+  ): Promise<{ success: boolean; videoUrl?: string; error?: string }> {
+    const existing = ZTTeamHookVideoService.ztteam_inFlight.get(imageId);
+    if (existing) {
+      this.logger.log(`[Render Limiter] Bài ${imageId} đang render/chờ render, bỏ qua yêu cầu trùng.`);
+      return existing;
+    }
+
+    const task = (async () => {
+      const waiting = ZTTeamHookVideoService.ztteam_renderWaiters.length;
+      if (ZTTeamHookVideoService.ztteam_activeRenders >= ZTTeamHookVideoService.ztteam_maxConcurrentRenders) {
+        this.logger.log(`[Render Limiter] Bài ${imageId} xếp hàng (đang chạy ${ZTTeamHookVideoService.ztteam_activeRenders}, chờ ${waiting + 1}).`);
+      }
+      await this.ztteam_acquireRenderSlot();
+      try {
+        return await this.ztteam_renderHookVideoInternal(imageId, options);
+      } finally {
+        this.ztteam_releaseRenderSlot();
+      }
+    })();
+
+    ZTTeamHookVideoService.ztteam_inFlight.set(imageId, task);
+    try {
+      return await task;
+    } finally {
+      ZTTeamHookVideoService.ztteam_inFlight.delete(imageId);
+    }
+  }
+
+  private async ztteam_renderHookVideoInternal(
     imageId: string,
     options?: { bgmFilename?: string; forceRegenHook?: boolean; videoEngine?: string }
   ): Promise<{ success: boolean; videoUrl?: string; error?: string }> {
