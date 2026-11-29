@@ -625,6 +625,68 @@ export class ZTTeamImageController {
     return { success: true };
   }
 
+  /** ZTTeam: Kiểm tra bài viết còn file ảnh hợp lệ trên ổ đĩa hay không */
+  private ztteam_hasImageFile(image: { id: string; image_url: string | null }): boolean {
+    if (!image.image_url) return false;
+    if (fs.existsSync(ztteam_getImagesPath(image.id, 'output.png'))) return true;
+
+    let fallback = '';
+    if (image.image_url.startsWith('/storage') || image.image_url.startsWith('storage')) {
+      fallback = path.join(ztteam_getStorageRoot(), image.image_url.replace(/^\/?storage[/\\]?/, ''));
+    } else if (fs.existsSync(image.image_url)) {
+      fallback = image.image_url;
+    } else {
+      fallback = path.join(ztteam_getStorageRoot(), image.image_url.replace(/^[/\\]+/, ''));
+    }
+    return !!fallback && fs.existsSync(fallback);
+  }
+
+  /**
+   * ZTTeam: Đưa các bài Lỗi Đăng Fanpage về lại hàng chờ đăng (chọn lẻ hoặc tất cả)
+   * POST /api/image/requeue-failed-posts
+   * - Chỉ đưa về hàng chờ (status COMPLETED, reset retry) các bài CHƯA ĐĂNG và CÒN file ảnh, giữ nguyên ảnh + caption.
+   * - Bài mất file ảnh bị bỏ qua (không vẽ lại AI hàng loạt để tránh quá tải VPS) -> dùng nút Thử lại từng bài.
+   */
+  @Post('requeue-failed-posts')
+  @UseGuards(ZTTeamAuthGuard)
+  async ztteam_requeueFailedPosts(@Body() body: { ids?: string[] }) {
+    const where: any = { status: 'FAILED', is_posted: false };
+    if (body?.ids && Array.isArray(body.ids) && body.ids.length > 0) {
+      where.id = { in: body.ids };
+    }
+
+    const failedPosts = await this.prisma.ztteam_images.findMany({
+      where,
+      select: { id: true, image_url: true },
+    });
+
+    const requeueIds: string[] = [];
+    let missingImage = 0;
+    for (const post of failedPosts) {
+      if (this.ztteam_hasImageFile(post)) {
+        requeueIds.push(post.id);
+      } else {
+        missingImage++;
+      }
+    }
+
+    if (requeueIds.length > 0) {
+      await this.prisma.ztteam_images.updateMany({
+        where: { id: { in: requeueIds }, status: 'FAILED', is_posted: false },
+        data: { status: 'COMPLETED', error_log: null, post_retry_count: 0 },
+      });
+    }
+
+    let message = requeueIds.length > 0
+      ? `Đã đưa ${requeueIds.length} bài lỗi về hàng chờ đăng.`
+      : 'Không có bài lỗi nào có thể đưa về hàng chờ.';
+    if (missingImage > 0) {
+      message += ` Bỏ qua ${missingImage} bài không còn file ảnh (dùng nút Thử lại từng bài để vẽ lại).`;
+    }
+
+    return { success: true, count: requeueIds.length, skipped: missingImage, message };
+  }
+
   /**
    * ZTTeam: Thử lại bài viết ảnh
    * - Nếu đã có file ảnh (image_url) và không có cờ force: Chỉ làm mới khung giờ xuất bản (status = COMPLETED), giữ nguyên ảnh, không vẽ lại.
@@ -639,25 +701,7 @@ export class ZTTeamImageController {
     const shouldForceRecreate = force === 'true' || force === '1';
 
     /** Kiểm tra xem ảnh đã có sẵn file ảnh hợp lệ trên đĩa hay chưa */
-    let hasExistingImageFile = false;
-    if (image.image_url) {
-      const absoluteImagePath = ztteam_getImagesPath(image.id, 'output.png');
-      if (fs.existsSync(absoluteImagePath)) {
-        hasExistingImageFile = true;
-      } else {
-        let fallback = '';
-        if (image.image_url.startsWith('/storage') || image.image_url.startsWith('storage')) {
-          fallback = path.join(ztteam_getStorageRoot(), image.image_url.replace(/^\/?storage[/\\]?/, ''));
-        } else if (fs.existsSync(image.image_url)) {
-          fallback = image.image_url;
-        } else {
-          fallback = path.join(ztteam_getStorageRoot(), image.image_url.replace(/^[/\\]+/, ''));
-        }
-        if (fallback && fs.existsSync(fallback)) {
-          hasExistingImageFile = true;
-        }
-      }
-    }
+    const hasExistingImageFile = this.ztteam_hasImageFile(image);
 
     /** Nếu đã có file ảnh và không ép buộc tạo lại ảnh: CHỈ LÀM MỚI KHUNG GIỜ VÀ ĐẶT LẠI TRẠNG THÁI COMPLETED */
     if (hasExistingImageFile && !shouldForceRecreate) {
