@@ -32,6 +32,37 @@ export class ZTTeamCrawlerService {
    *    - Content: TITLE VIẾT HOA + Part 1 / Hook kịch tính
    *    - First comment: Link đọc full câu chuyện trên website đích (tuỳ chọn)
    */
+  /**
+   * ZTTeam Queue Cap: Giới hạn số bài tồn (chưa đăng, chưa lỗi) của mỗi Page.
+   * Ngưỡng = max(auto_queue_limit, số slot/ngày x 2) => mỗi Page giữ tối đa ~2 ngày bài.
+   * Tránh crawler sản xuất vượt xa tốc độ đăng làm đầy ổ cứng VPS (sự cố 28/11/2026).
+   */
+  ztteam_getQueueCap(page: { auto_queue_limit?: number | null; schedule_fixed_times?: string[] | null }): number {
+    const slotsPerDay = Array.isArray(page.schedule_fixed_times) && page.schedule_fixed_times.length > 0
+      ? page.schedule_fixed_times.length
+      : 4;
+    return Math.max(page.auto_queue_limit || 3, slotsPerDay * 2);
+  }
+
+  /** Trả về tập id các Page còn chỗ trong hàng đợi */
+  async ztteam_getPageIdsWithQueueCapacity(pages: Array<{ id: string; auto_queue_limit?: number | null; schedule_fixed_times?: string[] | null }>): Promise<Set<string>> {
+    if (pages.length === 0) return new Set();
+    const counts = await this.prisma.ztteam_images.groupBy({
+      by: ['page_id'],
+      where: {
+        page_id: { in: pages.map(p => p.id) },
+        is_posted: false,
+        status: { not: 'FAILED' },
+      },
+      _count: { _all: true },
+    });
+    const queued = new Map<string, number>();
+    for (const c of counts) {
+      if (c.page_id) queued.set(c.page_id, c._count._all);
+    }
+    return new Set(pages.filter(p => (queued.get(p.id) || 0) < this.ztteam_getQueueCap(p)).map(p => p.id));
+  }
+
   async ztteam_crawlAndPublishStory(params: {
     sourceId?: string;
     sourceUrl: string;
@@ -270,7 +301,12 @@ export class ZTTeamCrawlerService {
       existingHistory.forEach(h => usedPageIds.add(h.page_id));
 
       /** Filter candidate pages that haven't received this post yet */
-      const eligiblePages = candidatePages.filter(p => !usedPageIds.has(p.id));
+      const notYetAssigned = candidatePages.filter(p => !usedPageIds.has(p.id));
+      /** ZTTeam Queue Cap: Ưu tiên chỉ chọn Page còn chỗ trong hàng đợi (nếu tất cả đều đầy thì giữ hành vi cũ) */
+      const withCapacity = await this.ztteam_getPageIdsWithQueueCapacity(notYetAssigned);
+      const eligiblePages = withCapacity.size > 0
+        ? notYetAssigned.filter(p => withCapacity.has(p.id))
+        : notYetAssigned;
 
       if (eligiblePages.length > 0) {
         /** Strict Round-Robin: Pick top 3 eligible pages that received a post least recently */

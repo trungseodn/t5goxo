@@ -105,8 +105,35 @@ export class ZTTeamCrawlerCron implements OnApplicationBootstrap {
           }
         }
 
+        /** ZTTeam Queue Cap: Nếu mọi Fanpage nhận bài từ nguồn này đã đủ bài tồn -> bỏ qua, không tốn AI/WP/ổ cứng */
+        try {
+          if (!(source.target_site as any).is_manual) {
+            const category = source.source_category ? String(source.source_category) : '';
+            const links = await this.prisma.ztteam_page_sources.findMany({
+              where: {
+                target_site_id: source.target_site_id,
+                is_active: true,
+                ...(category
+                  ? { OR: [{ target_category_id: null }, { target_category_id: '' }, { target_category_id: category }] }
+                  : {}),
+              },
+              include: { page: true },
+            });
+            const pages = links.map(l => l.page).filter((p: any) => p && p.is_active);
+            if (pages.length > 0) {
+              const withCapacity = await this.crawlerService.ztteam_getPageIdsWithQueueCapacity(pages);
+              if (withCapacity.size === 0) {
+                this.logger.log(`[Queue Cap] Bỏ qua nguồn ${source.source_url}: ${pages.length} Fanpage liên kết đều đã đủ bài tồn.`);
+                continue;
+              }
+            }
+          }
+        } catch (capErr: any) {
+          this.logger.warn(`[Queue Cap] Không kiểm tra được hàng đợi cho nguồn ${source.source_url}: ${capErr.message}`);
+        }
+
         this.logger.log(`Crawling source: ${source.source_url} for site: ${source.target_site.wp_url}`);
-        
+
         let timeoutHandle: NodeJS.Timeout | undefined;
         try {
           /** ZTTeam Watchdog: giới hạn thời gian cho từng nguồn, nguồn treo sẽ bị bỏ qua để xử lý nguồn tiếp theo */
