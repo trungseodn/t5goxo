@@ -1,4 +1,5 @@
 import { Injectable, Logger } from '@nestjs/common';
+import { ztteam_resolvePageAvatar } from '../common/ztteam_avatar.util';
 import { PrismaService } from '../prisma/prisma.service';
 import { ZTTeamFacebookService } from '../facebook/facebook.service';
 
@@ -633,7 +634,7 @@ export class ZTTeamDashboardService {
         leaderboard.push({
           pageId: page.id,
           pageName: page.name,
-          avatar: (page as any).branding_avatar_url || page.avatar,
+          avatar: ztteam_resolvePageAvatar(page as any),
           totalReels: published + failed,
           published,
           rate: published + failed > 0 ? Math.round((published / (published + failed)) * 100) : 100,

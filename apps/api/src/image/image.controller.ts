@@ -301,34 +301,61 @@ export class ZTTeamImageController {
     ]);
 
     const pageIds = [...new Set(images.map(r => r.page_id).filter((id): id is string => Boolean(id)))];
-    const lastPostedImages = await this.prisma.ztteam_images.findMany({
-      where: { page_id: { in: pageIds }, is_posted: true },
-      orderBy: { posted_at: 'desc' },
-      distinct: ['page_id']
-    });
-    const lastPostedReels = await this.prisma.ztteam_reels.findMany({
-      where: { page_id: { in: pageIds }, status: 'POSTED' },
-      orderBy: { updated_at: 'desc' },
-      distinct: ['page_id']
-    });
+    /**
+     * ZTTeam Perf: Lấy mốc đăng gần nhất theo Page bằng GROUP BY trong DB.
+     * (Trước đây dùng findMany + distinct => Prisma tải TOÀN BỘ bài đã đăng (~13MB) rồi lọc trong RAM.)
+     */
+    const [lastPostedImages, lastPostedReels] = pageIds.length > 0
+      ? await Promise.all([
+          this.prisma.ztteam_images.groupBy({
+            by: ['page_id'],
+            where: { page_id: { in: pageIds }, is_posted: true },
+            _max: { posted_at: true },
+          }),
+          this.prisma.ztteam_reels.groupBy({
+            by: ['page_id'],
+            where: { page_id: { in: pageIds }, status: 'POSTED' },
+            _max: { updated_at: true },
+          }),
+        ])
+      : [[], []];
 
     const lastPostedMap = new Map<string, Date>();
     for (const img of lastPostedImages) {
-      if (img.page_id && img.posted_at) lastPostedMap.set(img.page_id, img.posted_at);
+      if (img.page_id && img._max.posted_at) lastPostedMap.set(img.page_id, img._max.posted_at);
     }
     for (const r of lastPostedReels) {
+      const reelTime = r._max.updated_at;
+      if (!reelTime) continue;
       const existing = lastPostedMap.get(r.page_id);
-      if (!existing || r.updated_at > existing) {
-        lastPostedMap.set(r.page_id, r.updated_at);
+      if (!existing || reelTime > existing) {
+        lastPostedMap.set(r.page_id, reelTime);
       }
     }
-    
-    /** Simulate queue to get precise scheduled times for all pending images */
-    const allPending = await this.prisma.ztteam_images.findMany({
-       where: { status: { in: ['QUEUED', 'RENDERING', 'COMPLETED'] }, is_posted: false },
-       orderBy: { created_at: 'asc' },
-       include: { page: true }
-    });
+
+    /**
+     * Simulate queue to get precise scheduled times for pending images.
+     * ZTTeam Perf: Lịch của mỗi Page tính độc lập => chỉ cần bài chờ của các Page đang hiển thị,
+     * và chỉ lấy các cột cần cho việc tính lịch (trước đây tải toàn bộ ~3.400 bài kèm nội dung + Page).
+     */
+    const allPending = pageIds.length > 0
+      ? await this.prisma.ztteam_images.findMany({
+          where: { status: { in: ['QUEUED', 'RENDERING', 'COMPLETED'] }, is_posted: false, page_id: { in: pageIds } },
+          orderBy: { created_at: 'asc' },
+          select: {
+            id: true,
+            page_id: true,
+            page: {
+              select: {
+                auto_publish_enabled: true,
+                schedule_mode: true,
+                schedule_fixed_times: true,
+                schedule_immediate_gap_minutes: true,
+              },
+            },
+          },
+        })
+      : [];
     
     const pageNextTimeMap = new Map<string, Date | null>();
     const imageScheduledTimeMap = new Map<string, Date | null>();

@@ -1,4 +1,5 @@
 import { Injectable, Logger, BadRequestException } from '@nestjs/common';
+import { ztteam_resolvePageAvatar } from '../common/ztteam_avatar.util';
 import { HttpService } from '@nestjs/axios';
 import { PrismaService } from '../prisma/prisma.service';
 import { TelegramService } from '../telegram/telegram.service';
@@ -509,7 +510,7 @@ export class ZTTeamFacebookService {
         id: p.fb_page_id,
         internalId: p.id,
         name: p.name,
-        avatar: (p as any).branding_avatar_url || p.avatar,
+        avatar: ztteam_resolvePageAvatar(p as any),
         category: p.category,
         followersCount: p.follower_count,
         isActive: p.is_active,
@@ -769,7 +770,7 @@ export class ZTTeamFacebookService {
         internalId: p.id,
         name: p.name,
         category: p.category,
-        brandingAvatarUrl: (p as any).branding_avatar_url || null,
+        brandingAvatarUrl: (p as any).branding_avatar_url ? ztteam_resolvePageAvatar(p as any) : null,
         brandingCoverUrl: (p as any).branding_cover_url || null,
         brandingStatus: (p as any).branding_status || 'NONE',
         brandingType: (p as any).branding_type || (p as any).branding_target || 'both',
@@ -786,7 +787,7 @@ export class ZTTeamFacebookService {
         hasCustomAvatar: !!(p as any).branding_avatar_url,
         hasCustomCover: !!(p as any).branding_cover_url,
         followersCount: p.follower_count,
-        avatar: (p as any).branding_avatar_url || p.avatar,
+        avatar: ztteam_resolvePageAvatar(p as any),
         accountType: p.fb_account.business_id ? (p.fb_account.account_type || 'SYSTEM_USER') : 'PERSONAL',
         businessId: p.fb_account.business_id,
         businessName: p.fb_account.business_name || (p.fb_account.business_id ? 'Doanh Nghiệp BM' : 'Tài Khoản Cá Nhân'),
@@ -870,12 +871,12 @@ export class ZTTeamFacebookService {
       id: page.id,
       fb_page_id: page.fb_page_id,
       name: page.name,
-      avatar: page.avatar,
+      avatar: ztteam_resolvePageAvatar({ fb_page_id: page.fb_page_id, avatar: page.avatar }),
       isCheckpointBlocked,
       tags: page.tags,
       cover_url: (page as any).cover_url || null,
       branding: {
-        avatarUrl: (page as any).branding_avatar_url || page.avatar || null,
+        avatarUrl: ztteam_resolvePageAvatar(page as any),
         avatarPrompt: (page as any).branding_avatar_prompt || null,
         coverUrl: (page as any).branding_cover_url || (page as any).cover_url || null,
         coverPrompt: (page as any).branding_cover_prompt || null,
