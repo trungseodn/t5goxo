@@ -356,6 +356,15 @@ export class ZTTeamFetcherService {
     }
 
     const titleLower = trimmedTitle.toLowerCase();
+
+    /** ZTTeam: Chặn tiêu đề của trang lỗi / trang chặn bot (404, Not Found, Cloudflare...) */
+    if (
+      /page not found|trang không tồn tại|không tìm thấy trang|page (does not|doesn'?t) exist/i.test(trimmedTitle) ||
+      /^(404\b|not found\b|nothing (was )?found\b|access denied\b|just a moment\b|attention required\b)/i.test(trimmedTitle)
+    ) {
+      return { isValid: false, reason: `Tiêu đề là trang lỗi/không tồn tại ("${trimmedTitle.substring(0, 60)}")` };
+    }
+
     const genericTitles = [
       'news',
       'home',
@@ -958,6 +967,15 @@ export class ZTTeamFetcherService {
         directErr.message?.includes('Không phải bài viết hợp lệ')
       ) {
         throw directErr;
+      }
+
+      /**
+       * ZTTeam: Trang KHÔNG TỒN TẠI (HTTP 404/410) -> dừng luôn, KHÔNG gọi proxy.
+       * Trước đây proxy tải nội dung của chính trang 404 ("Page not found - New day") và đăng nó như một truyện
+       * (387 bài rác từ stories.kenh69.info, 21/11 - 11/12/2026).
+       */
+      if (/HTTP Error: (404|410)\b/.test(directErr?.message || '')) {
+        throw new HttpException(`Không phải bài viết hợp lệ (trang không tồn tại: ${directErr.message})`, HttpStatus.BAD_REQUEST);
       }
 
       this.logger.warn(`Direct fetch failed for ${url} (${directErr.message}). Automatically switching to bypass proxy...`);

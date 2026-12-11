@@ -647,7 +647,49 @@ export class ZTTeamPublisherCron {
   /**
    * Đăng bài ảnh lên Facebook Page
    */
+  /**
+   * ZTTeam Duplicate Guard: chốt chặn cuối trước khi gọi Facebook.
+   * Bỏ qua (status SKIPPED) nếu bài là trang lỗi, hoặc Page này ĐÃ ĐĂNG bài cùng WP ID / cùng tiêu đề.
+   * Trước đây có cặp bản ghi trùng (cùng Page + cùng WP ID, tạo cùng 1 giây) và bài rác "Page not found" lọt lên Fanpage.
+   */
+  private async ztteam_skipIfDuplicateOrJunk(image: any, page: any): Promise<boolean> {
+    const title = String(image.wp_post_title || '').trim();
+    let reason: string | null = null;
+
+    if (/(page not found|^404\b|nothing (was )?found|trang không tồn tại|không tìm thấy trang)/i.test(title)) {
+      reason = `[BỎ QUA - BÀI RÁC] Tiêu đề là trang lỗi: "${title.substring(0, 80)}"`;
+    } else if (image.page_id) {
+      const dup = await this.prisma.ztteam_images.findFirst({
+        where: {
+          id: { not: image.id },
+          page_id: image.page_id,
+          is_posted: true,
+          OR: [
+            { wp_post_id: image.wp_post_id },
+            ...(title ? [{ wp_post_title: { equals: title, mode: 'insensitive' as const } }] : []),
+          ],
+        },
+        select: { id: true, fb_post_id: true, posted_at: true },
+      });
+      if (dup) {
+        reason = `[BỎ QUA - TRÙNG BÀI] Page đã đăng bài này (bản ghi ${dup.id}, FB post ${dup.fb_post_id || '?'})`;
+      }
+    }
+
+    if (!reason) return false;
+
+    await this.prisma.ztteam_images.update({
+      where: { id: image.id },
+      data: { status: 'SKIPPED', error_log: reason },
+    });
+    this.logger.warn(`Page ${page.name}: ${reason} -> không đăng image ${image.id}`);
+    return true;
+  }
+
   private async ztteam_publishImage(image: any, page: any, forceImageOnly = false) {
+    if (await this.ztteam_skipIfDuplicateOrJunk(image, page)) {
+      return;
+    }
     this.logger.log(`Auto-publishing image ${image.id} to page ${page.name} (forceImageOnly: ${forceImageOnly})...`);
 
     try {
