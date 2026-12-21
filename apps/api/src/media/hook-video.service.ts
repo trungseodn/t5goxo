@@ -8,8 +8,12 @@ import { ztteam_getVideosPath, ztteam_getImagesPath, ztteam_getSourceOriginalsPa
 import * as path from 'path';
 import * as fs from 'fs';
 import { exec } from 'child_process';
+import { promisify } from 'util';
 import puppeteer from 'puppeteer';
 import axios from 'axios';
+import sharp from 'sharp';
+
+const execAsync = promisify(exec);
 
 /**
  * Danh sách 24 bộ màu Dark Seamless sang trọng, cao cấp cho Video Reel
@@ -307,6 +311,151 @@ export class ZTTeamHookVideoService {
     }
   }
 
+  /** Đo tổng thời lượng file nhạc nền bằng ffprobe để cắt đoạn bắt đầu ngẫu nhiên */
+  private async ztteam_probeAudioDuration(audioPath: string): Promise<number> {
+    try {
+      const { stdout } = await execAsync(
+        `ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 "${audioPath}"`,
+        { timeout: 10000 }
+      );
+      const parsed = parseFloat(String(stdout || '').trim());
+      return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  /**
+   * Chuẩn bị cấu hình âm thanh động (cắt vị trí ngẫu nhiên, biến thiên nhẹ tốc độ/âm lượng/fade)
+   * giúp phá dấu vân tay âm thanh trùng lặp giữa các video Reels.
+   */
+  private async ztteam_prepareDynamicAudio(audioPath: string, duration: number, baseVolume: number) {
+    const bgmTotal = await this.ztteam_probeAudioDuration(audioPath);
+    const tempo = Number((0.985 + Math.random() * 0.03).toFixed(3));
+    const vol = Number(Math.max(0.72, Math.min(0.95, baseVolume - 0.05 + Math.random() * 0.09)).toFixed(2));
+    const fadeIn = Number((0.35 + Math.random() * 0.30).toFixed(2));
+    const fadeOut = Number((1.25 + Math.random() * 0.45).toFixed(2));
+    const fadeOutStart = Number(Math.max(0.5, duration - fadeOut).toFixed(2));
+    const neededRaw = duration * tempo + 1.5;
+
+    let startSec = 0;
+    let inputFlags = '';
+
+    if (bgmTotal > neededRaw + 1) {
+      startSec = Number((Math.random() * (bgmTotal - neededRaw)).toFixed(2));
+      inputFlags = `-ss ${startSec} -t ${(neededRaw + 0.5).toFixed(2)} -i "${audioPath}"`;
+    } else {
+      startSec = bgmTotal > 4 ? Number((Math.random() * Math.max(0, bgmTotal - 3)).toFixed(2)) : 0;
+      inputFlags = `-stream_loop -1 -ss ${startSec} -t ${(neededRaw + 0.5).toFixed(2)} -i "${audioPath}"`;
+    }
+
+    return {
+      inputFlags,
+      startSec,
+      tempo,
+      vol,
+      buildFilter: (audioInputIdx: number) =>
+        `[${audioInputIdx}:a]atempo=${tempo},atrim=0:${duration},asetpts=PTS-STARTPTS,afade=t=in:st=0:d=${fadeIn},afade=t=out:st=${fadeOutStart}:d=${fadeOut},volume=${vol}[aout]`,
+    };
+  }
+
+  /** Tính thời lượng video động theo số từ + jitter ngẫu nhiên để tăng watch time & tránh trùng độ dài cứng 10s */
+  private ztteam_computeDynamicDuration(wordCount: number, mode: 'text_story' | 'hook_image'): number {
+    const base = mode === 'text_story'
+      ? Math.min(16, Math.max(12, Math.round(wordCount / 11)))
+      : Math.min(15, Math.max(11, Math.round(wordCount / 6.5)));
+    const jitter = 0.12 + Math.random() * 0.82;
+    return Number((base + jitter).toFixed(2));
+  }
+
+  /** Chuẩn hóa mã màu Hex #RRGGBB an toàn cho FFmpeg và SVG */
+  private ztteam_sanitizeHexColor(color: string | undefined, fallback = '#f3c35b'): string {
+    const m = String(color || '').match(/#[0-9a-fA-F]{6}/);
+    return m ? m[0] : fallback;
+  }
+
+  /** Tạo ảnh quầng sáng mềm 420x420 dùng cho chuyển động ambient mượt 30fps (không làm mờ chữ) */
+  private async ztteam_createAmbientGlowPng(outputPath: string, hexColor: string): Promise<void> {
+    const safeHex = this.ztteam_sanitizeHexColor(hexColor, '#38bdf8');
+    const svg = `<svg width="420" height="420" xmlns="http://www.w3.org/2000/svg">
+      <defs>
+        <radialGradient id="orb" cx="50%" cy="50%" r="50%">
+          <stop offset="0%" stop-color="${safeHex}" stop-opacity="0.22" />
+          <stop offset="50%" stop-color="${safeHex}" stop-opacity="0.09" />
+          <stop offset="100%" stop-color="${safeHex}" stop-opacity="0" />
+        </radialGradient>
+      </defs>
+      <circle cx="210" cy="210" r="210" fill="url(#orb)" />
+    </svg>`;
+    await sharp(Buffer.from(svg)).png().toFile(outputPath);
+  }
+
+  /** Chọn chuỗi tự nhiên theo hash bài viết để tránh lặp OCR y hệt trên mọi video */
+  private ztteam_pickVariedText(seed: string, variants: string[]): string {
+    let hash = 0;
+    for (let i = 0; i < seed.length; i++) {
+      hash = (hash << 5) - hash + seed.charCodeAt(i);
+      hash |= 0;
+    }
+    return variants[Math.abs(hash) % variants.length];
+  }
+
+  /** Làm mềm các chuỗi CTA/Pill dễ bị Meta OCR đánh dấu là Engagement Bait */
+  private ztteam_softenBaitText(text: string | undefined, seed: string): string {
+    const clean = String(text || '').trim();
+    const softCtas = [
+      'Continue Reading...',
+      'More Details Below →',
+      'Part 2 Continues...',
+      'See What Happened Next →',
+      'Read How It Ended...',
+      'The Story Continues...',
+    ];
+    if (!clean || /in comment|comment\s*👇|comment below|drop\s*"?yes"?|leave\s*"?yes"?/i.test(clean)) {
+      return this.ztteam_pickVariedText(seed, softCtas);
+    }
+    return clean;
+  }
+
+  /** Làm mềm subtitle header để tránh chữ "Viral Reel / Viral Stories" cứng lặp lại */
+  private ztteam_softenSubtitle(subtitle: string | undefined, seed: string): string {
+    const clean = String(subtitle || '').trim();
+    const softSubtitles = [
+      'Daily Chronicles',
+      'Real Life Stories',
+      'Featured Story',
+      'True Moments',
+      'Community Stories',
+      'Untold Stories',
+    ];
+    if (!clean) return this.ztteam_pickVariedText(seed, softSubtitles);
+    return clean
+      .replace(/⚡\s*Viral Reel/gi, 'Featured Story')
+      .replace(/Viral Stories/gi, this.ztteam_pickVariedText(seed, softSubtitles))
+      .replace(/Facebook Creator\s*•\s*/gi, '');
+  }
+
+  /** Chạy lệnh FFmpeg an toàn với ưu tiên CPU thấp (nice -n 15 trên Linux) */
+  private async ztteam_execFfmpeg(ffmpegCmd: string, label: string): Promise<void> {
+    const finalCmd = process.platform === 'linux' ? `nice -n 15 ${ffmpegCmd}` : ffmpegCmd;
+    await new Promise<void>((resolve, reject) => {
+      exec(finalCmd, { maxBuffer: 1024 * 1024 * 30 }, (error, stdout, stderr) => {
+        if (error) {
+          const cleanStderr = (stderr || error.message || '').trim();
+          const lines = cleanStderr
+            .split('\n')
+            .map(l => l.trim())
+            .filter(l => l.length > 0 && !l.startsWith('ffmpeg version') && !l.startsWith('built with') && !l.startsWith('configuration:'));
+          const actualError = lines.slice(-3).join(' | ') || error.message;
+          this.logger.error(`${label} error: ${error.message}\n${cleanStderr}`);
+          reject(new Error(actualError));
+        } else {
+          resolve();
+        }
+      });
+    });
+  }
+
   /**
    * ZTTeam: Render video Reel 10s siêu sắc nét từ hình ảnh Hook hoặc Text Story kính mờ Frosted Glass
    * (được xếp hàng qua Render Limiter)
@@ -554,12 +703,12 @@ export class ZTTeamHookVideoService {
           textColor: layout.textColor || fallbackTheme.textColor || '#ffffff',
           ctaColor: layout.ctaColor || fallbackTheme.ctaColor,
           verifiedColor: '#1877F2',
-          ctaText: layout.ctaText || 'Continue Reading...',
+          ctaText: this.ztteam_softenBaitText(layout.ctaText, `${imageId}_cta`),
           hasVerified: layout.hasVerified !== undefined ? Boolean(layout.hasVerified) : true,
           hasFollowBtn: layout.hasFollowBtn !== undefined ? Boolean(layout.hasFollowBtn) : false,
           isCensoredName: layout.isCensoredName !== undefined ? Boolean(layout.isCensoredName) : false,
           hasBottomPill: layout.hasBottomPill !== undefined ? Boolean(layout.hasBottomPill) : false,
-          bottomPillText: layout.bottomPillText || 'Full Story In Comment 👇',
+          bottomPillText: this.ztteam_softenBaitText(layout.bottomPillText, `${imageId}_pill`),
         };
 
         this.logger.log(`[Text Story Reel] Fanpage "${pageName}" (Post: ${imageRecord.wp_post_id}) sử dụng template: ${theme.name}`);
@@ -909,7 +1058,7 @@ export class ZTTeamHookVideoService {
         </svg>` : ''}
         ${theme.hasFollowBtn ? `<span class="follow-badge">+ Follow</span>` : ''}
       </div>
-      <span class="post-submeta">${layout.authorSubtitle || '4 hours ago • A Text Story • facebook.com'}</span>
+      <span class="post-submeta">${this.ztteam_softenSubtitle(layout.authorSubtitle || '4 hours ago • A Text Story', `${imageId}_sub`)}</span>
     </div>
   </div>
 
@@ -991,16 +1140,70 @@ export class ZTTeamHookVideoService {
           }
         });
 
-        const framePngPath = path.join(tempDir, 'text_story_frame.png');
-        await page.screenshot({ path: framePngPath, omitBackground: false, type: 'png' });
+        /** Chụp đa giai đoạn (progressive reveal) giữ nguyên 100% độ sắc nét kính mờ và vị trí chữ */
+        const stage1Path = path.join(tempDir, 'text_story_stage1.png');
+        const stage2Path = path.join(tempDir, 'text_story_stage2.png');
+        const stage3Path = path.join(tempDir, 'text_story_stage3.png');
+        const glowPngPath = path.join(tempDir, 'text_story_glow.png');
+        const totalParagraphs = storyData.paragraphs.length;
+        const useThreeStages = totalParagraphs >= 2;
+
+        // Stage 1: Chỉ hiện Hook + Đoạn 1 (thu hút 3 giây đầu tức thì)
+        await page.evaluate(() => {
+          const ps = document.querySelectorAll('.story-p') as NodeListOf<HTMLElement>;
+          ps.forEach((el, idx) => { el.style.visibility = idx === 0 ? 'visible' : 'hidden'; });
+          const cta = document.querySelector('.cta-row') as HTMLElement;
+          if (cta) cta.style.visibility = 'hidden';
+          const pill = document.querySelector('.bottom-pill-wrapper') as HTMLElement;
+          if (pill) pill.style.visibility = 'hidden';
+        });
+        await page.screenshot({ path: stage1Path, omitBackground: false, type: 'png' });
+
+        if (useThreeStages) {
+          // Stage 2: Mở dần nửa đầu câu chuyện (giữ nhịp đọc ở giây 1.3 - 3.4)
+          const midVisibleCount = totalParagraphs >= 3 ? Math.ceil(totalParagraphs / 2) : 2;
+          await page.evaluate((count: number) => {
+            const ps = document.querySelectorAll('.story-p') as NodeListOf<HTMLElement>;
+            ps.forEach((el, idx) => { el.style.visibility = idx < count ? 'visible' : 'hidden'; });
+            const cta = document.querySelector('.cta-row') as HTMLElement;
+            if (cta) cta.style.visibility = 'hidden';
+            const pill = document.querySelector('.bottom-pill-wrapper') as HTMLElement;
+            if (pill) pill.style.visibility = 'hidden';
+          }, midVisibleCount);
+          await page.screenshot({ path: stage2Path, omitBackground: false, type: 'png' });
+
+          // Stage 3: Hiện toàn bộ câu chuyện + CTA mềm
+          await page.evaluate(() => {
+            const ps = document.querySelectorAll('.story-p') as NodeListOf<HTMLElement>;
+            ps.forEach(el => { el.style.visibility = 'visible'; });
+            const cta = document.querySelector('.cta-row') as HTMLElement;
+            if (cta) cta.style.visibility = 'visible';
+            const pill = document.querySelector('.bottom-pill-wrapper') as HTMLElement;
+            if (pill) pill.style.visibility = 'visible';
+          });
+          await page.screenshot({ path: stage3Path, omitBackground: false, type: 'png' });
+        } else {
+          // 2 giai đoạn nếu câu chuyện chỉ có 1 đoạn: Stage 2 hiện đủ CTA
+          await page.evaluate(() => {
+            const ps = document.querySelectorAll('.story-p') as NodeListOf<HTMLElement>;
+            ps.forEach(el => { el.style.visibility = 'visible'; });
+            const cta = document.querySelector('.cta-row') as HTMLElement;
+            if (cta) cta.style.visibility = 'visible';
+            const pill = document.querySelector('.bottom-pill-wrapper') as HTMLElement;
+            if (pill) pill.style.visibility = 'visible';
+          });
+          await page.screenshot({ path: stage2Path, omitBackground: false, type: 'png' });
+        }
+
         await browser.close();
         browser = null;
 
-        if (!fs.existsSync(framePngPath)) {
-          throw new Error('Lỗi Puppeteer: File text_story_frame.png không được tạo thành công.');
+        if (!fs.existsSync(stage1Path) || !fs.existsSync(stage2Path)) {
+          throw new Error('Lỗi Puppeteer: Không thể chụp đủ các khung hình Text Story.');
         }
 
-        const preferredBgm = options?.bgmFilename || imageRecord.page?.default_bgm || 'kiss_of_spring.mp4';
+        /** Bỏ fallback cứng kiss_of_spring.mp4 -> xoay vòng toàn bộ kho BGM */
+        const preferredBgm = options?.bgmFilename || imageRecord.page?.default_bgm;
         const audioPath = this.bgmService.ztteam_resolveBgmPath(preferredBgm);
 
         const videosDir = ztteam_getVideosPath();
@@ -1011,25 +1214,55 @@ export class ZTTeamHookVideoService {
         const timestamp = Date.now();
         const outputFilename = `text_story_reel_${imageId}_${timestamp}.mp4`;
         const outputVideoPath = path.join(videosDir, outputFilename);
-        const duration = 10;
+        const duration = this.ztteam_computeDynamicDuration(wordCount, 'text_story');
+        const audioSpec = await this.ztteam_prepareDynamicAudio(audioPath, duration, 0.85);
 
-        // Video chữ tĩnh 100% không zoom chậm, hình ảnh sắc nét, viền và chữ đứng yên vững chắc
-        const ffmpegCmd = `ffmpeg -y -loop 1 -t ${duration} -i "${framePngPath}" -t ${duration} -i "${audioPath}" -filter_complex "[1:a]atrim=0:${duration},asetpts=PTS-STARTPTS,afade=t=in:st=0:d=0.5,afade=t=out:st=${duration - 1.5}:d=1.5,volume=0.85[aout]" -map 0:v -map "[aout]" -c:v libx264 -crf 18 -preset medium -pix_fmt yuv420p -r 30 -b:v 8M -maxrate 12M -bufsize 16M -c:a aac -b:a 192k -t ${duration} "${outputVideoPath}"`;
+        const accentHex = this.ztteam_sanitizeHexColor(theme.ctaColor || theme.hookColor, '#38bdf8');
+        await this.ztteam_createAmbientGlowPng(glowPngPath, accentHex);
 
-        await new Promise<void>((resolve, reject) => {
-          exec(ffmpegCmd, { maxBuffer: 1024 * 1024 * 30 }, (error, stdout, stderr) => {
-            if (error) {
-              const cleanStderr = (stderr || error.message || '').trim();
-              const lines = cleanStderr.split('\n').map(l => l.trim()).filter(l => l.length > 0 && !l.startsWith('ffmpeg version') && !l.startsWith('built with') && !l.startsWith('configuration:'));
-              const actualError = lines.slice(-3).join(' | ') || error.message;
-              this.logger.error(`FFmpeg text story render error: ${error.message}\n${cleanStderr}`);
-              reject(new Error(actualError));
-            } else {
-              this.logger.log(`FFmpeg text story render completed: ${outputFilename}`);
-              resolve();
-            }
-          });
-        });
+        const xf = 0.45;
+        const t1 = Number((1.2 + Math.random() * 0.45).toFixed(2));
+        const t2 = Number((t1 + 1.85 + Math.random() * 0.55).toFixed(2));
+        const phase = Number((Math.random() * 6.28).toFixed(2));
+        const glowXExpr = `330+340*sin(t*0.52+${phase})`;
+        const glowYExpr = `380+260*cos(t*0.38+${phase})`;
+
+        let ffmpegCmd = '';
+        if (useThreeStages) {
+          const s0Dur = Number((t1 + xf + 0.25).toFixed(2));
+          const s1Dur = Number((t2 - t1 + xf + 0.25).toFixed(2));
+          const s2Dur = Number((duration - t2 + 0.5).toFixed(2));
+          const filterComplex =
+            `[0:v]format=yuv420p,setsar=1[s0];` +
+            `[1:v]format=yuv420p,setsar=1[s1];` +
+            `[2:v]format=yuv420p,setsar=1[s2];` +
+            `[s0][s1]xfade=transition=fade:duration=${xf}:offset=${t1}[x1];` +
+            `[x1][s2]xfade=transition=fade:duration=${xf}:offset=${t2}[x2];` +
+            `[3:v]format=rgba[glow];` +
+            `[x2][glow]overlay=x='${glowXExpr}':y='${glowYExpr}':shortest=1[with_glow];` +
+            `color=c=${accentHex}@0.92:s=1080x6:r=30:d=${duration},format=rgba[pbar];` +
+            `[with_glow][pbar]overlay=x='-1080+1080*(t/${duration})':y=0:shortest=1[vout];` +
+            audioSpec.buildFilter(4);
+
+          ffmpegCmd = `ffmpeg -y -loop 1 -framerate 30 -t ${s0Dur} -i "${stage1Path}" -loop 1 -framerate 30 -t ${s1Dur} -i "${stage2Path}" -loop 1 -framerate 30 -t ${s2Dur} -i "${stage3Path}" -loop 1 -framerate 30 -t ${duration} -i "${glowPngPath}" ${audioSpec.inputFlags} -filter_complex "${filterComplex}" -map "[vout]" -map "[aout]" -c:v libx264 -crf 19 -preset fast -pix_fmt yuv420p -r 30 -maxrate 10M -bufsize 16M -c:a aac -b:a 192k -map_metadata -1 -movflags +faststart -t ${duration} "${outputVideoPath}"`;
+        } else {
+          const s0Dur = Number((t1 + xf + 0.25).toFixed(2));
+          const s1Dur = Number((duration - t1 + 0.5).toFixed(2));
+          const filterComplex =
+            `[0:v]format=yuv420p,setsar=1[s0];` +
+            `[1:v]format=yuv420p,setsar=1[s1];` +
+            `[s0][s1]xfade=transition=fade:duration=${xf}:offset=${t1}[x1];` +
+            `[2:v]format=rgba[glow];` +
+            `[x1][glow]overlay=x='${glowXExpr}':y='${glowYExpr}':shortest=1[with_glow];` +
+            `color=c=${accentHex}@0.92:s=1080x6:r=30:d=${duration},format=rgba[pbar];` +
+            `[with_glow][pbar]overlay=x='-1080+1080*(t/${duration})':y=0:shortest=1[vout];` +
+            audioSpec.buildFilter(3);
+
+          ffmpegCmd = `ffmpeg -y -loop 1 -framerate 30 -t ${s0Dur} -i "${stage1Path}" -loop 1 -framerate 30 -t ${s1Dur} -i "${stage2Path}" -loop 1 -framerate 30 -t ${duration} -i "${glowPngPath}" ${audioSpec.inputFlags} -filter_complex "${filterComplex}" -map "[vout]" -map "[aout]" -c:v libx264 -crf 19 -preset fast -pix_fmt yuv420p -r 30 -maxrate 10M -bufsize 16M -c:a aac -b:a 192k -map_metadata -1 -movflags +faststart -t ${duration} "${outputVideoPath}"`;
+        }
+
+        await this.ztteam_execFfmpeg(ffmpegCmd, 'FFmpeg text story render');
+        this.logger.log(`FFmpeg text story render completed: ${outputFilename} (${duration}s, bgmOffset=${audioSpec.startSec}s, tempo=${audioSpec.tempo})`);
 
         const videoUrl = `/storage/videos/${outputFilename}`;
 
@@ -1046,9 +1279,11 @@ export class ZTTeamHookVideoService {
 
         this.eventEmitter.emit('image.updated', updated);
 
-        try {
-          if (fs.existsSync(framePngPath)) fs.unlinkSync(framePngPath);
-        } catch (e) { /** Bỏ qua */ }
+        for (const tmpFile of [stage1Path, stage2Path, stage3Path, glowPngPath]) {
+          try {
+            if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
+          } catch (e) { /** Bỏ qua */ }
+        }
 
         return { success: true, videoUrl };
       }
@@ -1262,7 +1497,7 @@ export class ZTTeamHookVideoService {
           }
         <div class="fanpage-meta">
           <div class="fanpage-name">${pageName}</div>
-          <div class="fanpage-subtitle">Facebook Creator • Viral Stories</div>
+          <div class="fanpage-subtitle">${this.ztteam_softenSubtitle('', `${imageId}_hook_sub`)}</div>
         </div>
       </div>
 
@@ -1271,7 +1506,7 @@ export class ZTTeamHookVideoService {
       </div>
 
       <div class="hook-footer">
-        <span class="footer-cta">Full Story In Comment 👇</span>
+        <span class="footer-cta">${this.ztteam_softenBaitText('', `${imageId}_hook_cta`)}</span>
       </div>
     </div>
   </div>
@@ -1327,20 +1562,78 @@ export class ZTTeamHookVideoService {
         }
       });
 
-      const overlayPngPath = path.join(tempDir, 'frame_overlay.png');
-      await page.screenshot({ path: overlayPngPath, omitBackground: true, type: 'png' });
+      /** Chụp tách lớp trong suốt để tạo hiệu ứng xuất hiện dần từng đoạn chữ ở 3-4 giây đầu */
+      const overlayBasePath = path.join(tempDir, 'frame_overlay_base.png');
+      const overlayP2Path = path.join(tempDir, 'frame_overlay_p2.png');
+      const overlayP3Path = path.join(tempDir, 'frame_overlay_p3.png');
+      const hasP3 = aiResult.paragraphs.length >= 2;
+
+      // Lớp 1 (Base): Khung card + Header + Đoạn 1 (hiển thị ngay từ giây 0)
+      await page.evaluate(() => {
+        const ps = document.querySelectorAll('.hook-p') as NodeListOf<HTMLElement>;
+        ps.forEach((el, idx) => { el.style.visibility = idx === 0 ? 'visible' : 'hidden'; });
+        const footer = document.querySelector('.hook-footer') as HTMLElement;
+        if (footer) footer.style.visibility = 'hidden';
+      });
+      await page.screenshot({ path: overlayBasePath, omitBackground: true, type: 'png' });
+
+      // Chuyển khung card & nền sang trong suốt tuyệt đối để chỉ chụp riêng phần chữ của Lớp 2 & 3
+      await page.evaluate(() => {
+        const bottom = document.querySelector('.section-bottom-seamless') as HTMLElement;
+        if (bottom) bottom.style.visibility = 'hidden';
+        const header = document.querySelector('.fanpage-header-row') as HTMLElement;
+        if (header) header.style.visibility = 'hidden';
+        const card = document.querySelector('.hook-card') as HTMLElement;
+        if (card) {
+          card.style.background = 'transparent';
+          card.style.borderColor = 'transparent';
+          card.style.boxShadow = 'none';
+          card.style.backdropFilter = 'none';
+          (card.style as any).webkitBackdropFilter = 'none';
+        }
+      });
+
+      if (hasP3) {
+        // Lớp 2: Chỉ hiện Đoạn 2 (fade-in ở ~1.4s)
+        await page.evaluate(() => {
+          const ps = document.querySelectorAll('.hook-p') as NodeListOf<HTMLElement>;
+          ps.forEach((el, idx) => { el.style.visibility = idx === 1 ? 'visible' : 'hidden'; });
+          const footer = document.querySelector('.hook-footer') as HTMLElement;
+          if (footer) footer.style.visibility = 'hidden';
+        });
+        await page.screenshot({ path: overlayP2Path, omitBackground: true, type: 'png' });
+
+        // Lớp 3: Hiện các đoạn còn lại + CTA footer (fade-in ở ~3.3s)
+        await page.evaluate(() => {
+          const ps = document.querySelectorAll('.hook-p') as NodeListOf<HTMLElement>;
+          ps.forEach((el, idx) => { el.style.visibility = idx >= 2 ? 'visible' : 'hidden'; });
+          const footer = document.querySelector('.hook-footer') as HTMLElement;
+          if (footer) footer.style.visibility = 'visible';
+        });
+        await page.screenshot({ path: overlayP3Path, omitBackground: true, type: 'png' });
+      } else {
+        // Trường hợp chỉ có 1 đoạn: Lớp 2 hiện CTA footer
+        await page.evaluate(() => {
+          const ps = document.querySelectorAll('.hook-p') as NodeListOf<HTMLElement>;
+          ps.forEach(el => { el.style.visibility = 'hidden'; });
+          const footer = document.querySelector('.hook-footer') as HTMLElement;
+          if (footer) footer.style.visibility = 'visible';
+        });
+        await page.screenshot({ path: overlayP2Path, omitBackground: true, type: 'png' });
+      }
+
       await browser.close();
       browser = null;
 
-      if (!fs.existsSync(overlayPngPath)) {
-        throw new Error('Lỗi Puppeteer: File frame_overlay.png không được tạo thành công.');
+      if (!fs.existsSync(overlayBasePath) || !fs.existsSync(overlayP2Path)) {
+        throw new Error('Lỗi Puppeteer: Không thể chụp đủ các lớp overlay cho Hook Image.');
       }
 
       /** 6. Lấy file nhạc nền BGM từ thư viện */
       const preferredBgm = options?.bgmFilename || imageRecord.page?.default_bgm;
       const audioPath = this.bgmService.ztteam_resolveBgmPath(preferredBgm);
 
-      /** 7. Render Video bằng FFmpeg với Cinematic Ken Burns Zoom (1.0 -> 1.035) chuẩn từ test_render_sharp_reel_video.js */
+      /** 7. Render Video bằng FFmpeg: 4 kiểu Ken Burns đa hướng + chữ hiện dần + thanh tiến trình + BGM ngẫu nhiên */
       const videosDir = ztteam_getVideosPath();
       if (!fs.existsSync(videosDir)) {
         fs.mkdirSync(videosDir, { recursive: true });
@@ -1349,24 +1642,61 @@ export class ZTTeamHookVideoService {
       const timestamp = Date.now();
       const outputFilename = `hook_reel_${imageId}_${timestamp}.mp4`;
       const outputVideoPath = path.join(videosDir, outputFilename);
-      const duration = 10;
+      const duration = this.ztteam_computeDynamicDuration(wordCount, 'hook_image');
+      const audioSpec = await this.ztteam_prepareDynamicAudio(audioPath, duration, 0.88);
 
-      const ffmpegCmd = `ffmpeg -y -loop 1 -t ${duration} -i "${sourceImagePath}" -loop 1 -t ${duration} -i "${overlayPngPath}" -t ${duration} -i "${audioPath}" -filter_complex "[0:v]scale=1080:774:force_original_aspect_ratio=increase,crop=1080:774:(in_w-1080)/2:(in_h-774)/2,scale='1080*(1+0.035*t/${duration})':-1:eval=frame:flags=bicubic,crop=1080:774:(in_w-1080)/2:(in_h-774)/2[fg];color=c=#011114:s=1080x1920:d=${duration}[base];[base][fg]overlay=0:0[with_img];[with_img][1:v]overlay=0:0[vout];[2:a]atrim=0:${duration},asetpts=PTS-STARTPTS,afade=t=in:st=0:d=0.4,afade=t=out:st=${duration - 1.5}:d=1.5,volume=0.9[aout]" -map "[vout]" -map "[aout]" -c:v libx264 -crf 18 -preset medium -pix_fmt yuv420p -r 30 -b:v 8M -maxrate 12M -bufsize 16M -c:a aac -b:a 192k -t ${duration} "${outputVideoPath}"`;
+      const kbMode = Math.floor(Math.random() * 4);
+      const contrast = Number((1.01 + Math.random() * 0.04).toFixed(2));
+      const sat = Number((1.02 + Math.random() * 0.06).toFixed(2));
 
-      await new Promise<void>((resolve, reject) => {
-        exec(ffmpegCmd, { maxBuffer: 1024 * 1024 * 30 }, (error, stdout, stderr) => {
-          if (error) {
-            const cleanStderr = (stderr || error.message || '').trim();
-            const lines = cleanStderr.split('\n').map(l => l.trim()).filter(l => l.length > 0 && !l.startsWith('ffmpeg version') && !l.startsWith('built with') && !l.startsWith('configuration:'));
-            const actualError = lines.slice(-3).join(' | ') || error.message;
-            this.logger.error(`FFmpeg render error: ${error.message}\n${cleanStderr}`);
-            reject(new Error(actualError));
-          } else {
-            this.logger.log(`FFmpeg render completed: ${outputFilename}`);
-            resolve();
-          }
-        });
-      });
+      let fgFilter = '';
+      if (kbMode === 0) {
+        fgFilter = `[0:v]scale=1080:774:force_original_aspect_ratio=increase,crop=1080:774:(in_w-1080)/2:(in_h-774)/2,scale='1080*(1+0.11*t/${duration})':-1:eval=frame:flags=bicubic,crop=1080:774:(in_w-1080)/2:(in_h-774)/2,eq=contrast=${contrast}:saturation=${sat}[fg]`;
+      } else if (kbMode === 1) {
+        fgFilter = `[0:v]scale=1080:774:force_original_aspect_ratio=increase,crop=1080:774:(in_w-1080)/2:(in_h-774)/2,scale='1080*(1.11-0.11*t/${duration})':-1:eval=frame:flags=bicubic,crop=1080:774:(in_w-1080)/2:(in_h-774)/2,eq=contrast=${contrast}:saturation=${sat}[fg]`;
+      } else if (kbMode === 2) {
+        fgFilter = `[0:v]scale=1240:888:force_original_aspect_ratio=increase,crop=1240:888:(in_w-1240)/2:(in_h-888)/2,crop=1080:774:'(in_w-1080)*t/${duration}':'(in_h-774)/2',eq=contrast=${contrast}:saturation=${sat}[fg]`;
+      } else {
+        fgFilter = `[0:v]scale=1240:888:force_original_aspect_ratio=increase,crop=1240:888:(in_w-1240)/2:(in_h-888)/2,crop=1080:774:'(in_w-1080)*(1-t/${duration})':'(in_h-774)/2',eq=contrast=${contrast}:saturation=${sat}[fg]`;
+      }
+
+      const t1 = Number((1.25 + Math.random() * 0.45).toFixed(2));
+      const t2 = Number((t1 + 1.8 + Math.random() * 0.55).toFixed(2));
+      const accentHex = this.ztteam_sanitizeHexColor(pal.highlightColor, '#f3c35b');
+
+      let ffmpegCmd = '';
+      if (hasP3) {
+        const filterComplex =
+          `${fgFilter};` +
+          `color=c=#011114:s=1080x1920:r=30:d=${duration}[base];` +
+          `[base][fg]overlay=0:0:shortest=1[with_img];` +
+          `[with_img][1:v]overlay=0:0:shortest=1[l1];` +
+          `[2:v]format=rgba,fade=t=in:st=${t1}:d=0.45:alpha=1[p2];` +
+          `[l1][p2]overlay=0:0:shortest=1[l2];` +
+          `[3:v]format=rgba,fade=t=in:st=${t2}:d=0.45:alpha=1[p3];` +
+          `[l2][p3]overlay=0:0:shortest=1[with_text];` +
+          `color=c=${accentHex}@0.92:s=1080x6:r=30:d=${duration},format=rgba[pbar];` +
+          `[with_text][pbar]overlay=x='-1080+1080*(t/${duration})':y=0:shortest=1[vout];` +
+          audioSpec.buildFilter(4);
+
+        ffmpegCmd = `ffmpeg -y -loop 1 -framerate 30 -t ${duration} -i "${sourceImagePath}" -loop 1 -framerate 30 -t ${duration} -i "${overlayBasePath}" -loop 1 -framerate 30 -t ${duration} -i "${overlayP2Path}" -loop 1 -framerate 30 -t ${duration} -i "${overlayP3Path}" ${audioSpec.inputFlags} -filter_complex "${filterComplex}" -map "[vout]" -map "[aout]" -c:v libx264 -crf 19 -preset fast -pix_fmt yuv420p -r 30 -maxrate 10M -bufsize 16M -c:a aac -b:a 192k -map_metadata -1 -movflags +faststart -t ${duration} "${outputVideoPath}"`;
+      } else {
+        const filterComplex =
+          `${fgFilter};` +
+          `color=c=#011114:s=1080x1920:r=30:d=${duration}[base];` +
+          `[base][fg]overlay=0:0:shortest=1[with_img];` +
+          `[with_img][1:v]overlay=0:0:shortest=1[l1];` +
+          `[2:v]format=rgba,fade=t=in:st=${t1}:d=0.45:alpha=1[p2];` +
+          `[l1][p2]overlay=0:0:shortest=1[with_text];` +
+          `color=c=${accentHex}@0.92:s=1080x6:r=30:d=${duration},format=rgba[pbar];` +
+          `[with_text][pbar]overlay=x='-1080+1080*(t/${duration})':y=0:shortest=1[vout];` +
+          audioSpec.buildFilter(3);
+
+        ffmpegCmd = `ffmpeg -y -loop 1 -framerate 30 -t ${duration} -i "${sourceImagePath}" -loop 1 -framerate 30 -t ${duration} -i "${overlayBasePath}" -loop 1 -framerate 30 -t ${duration} -i "${overlayP2Path}" ${audioSpec.inputFlags} -filter_complex "${filterComplex}" -map "[vout]" -map "[aout]" -c:v libx264 -crf 19 -preset fast -pix_fmt yuv420p -r 30 -maxrate 10M -bufsize 16M -c:a aac -b:a 192k -map_metadata -1 -movflags +faststart -t ${duration} "${outputVideoPath}"`;
+      }
+
+      await this.ztteam_execFfmpeg(ffmpegCmd, 'FFmpeg hook image render');
+      this.logger.log(`FFmpeg render completed: ${outputFilename} (${duration}s, kbMode=${kbMode}, bgmOffset=${audioSpec.startSec}s, tempo=${audioSpec.tempo})`);
 
       const videoUrl = `/storage/videos/${outputFilename}`;
 
@@ -1385,10 +1715,12 @@ export class ZTTeamHookVideoService {
       this.eventEmitter.emit('image.updated', updated);
 
       /** Dọn dẹp frame tạm */
-      try {
-        if (fs.existsSync(overlayPngPath)) fs.unlinkSync(overlayPngPath);
-      } catch (e) {
-        /** Bỏ qua */
+      for (const tmpFile of [overlayBasePath, overlayP2Path, overlayP3Path]) {
+        try {
+          if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
+        } catch (e) {
+          /** Bỏ qua */
+        }
       }
 
       return { success: true, videoUrl };
