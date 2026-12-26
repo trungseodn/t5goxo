@@ -1311,6 +1311,68 @@ export class ZTTeamFacebookService {
     };
   }
 
+  /**
+   * ZTTeam: Tắt / Bật Tự Động Đăng Hàng Loạt (Giữ nguyên toàn bộ lịch đăng, nguồn cào & mẫu video)
+   */
+  async ztteam_bulkToggleAutoPublish(
+    userId: string,
+    data: { pageIds: string[]; autoPublishEnabled: boolean }
+  ) {
+    const { pageIds, autoPublishEnabled } = data || ({} as any);
+
+    if (!Array.isArray(pageIds) || pageIds.length === 0) {
+      throw new BadRequestException('Vui lòng chọn ít nhất 1 Fanpage');
+    }
+    if (typeof autoPublishEnabled !== 'boolean') {
+      throw new BadRequestException('Trạng thái bật/tắt đăng không hợp lệ');
+    }
+
+    const isAdmin = await this.ztteam_checkIsAdmin(userId);
+    const pages = await this.prisma.ztteam_pages.findMany({
+      where: {
+        OR: [
+          { id: { in: pageIds } },
+          { fb_page_id: { in: pageIds } }
+        ],
+        ...(isAdmin ? {} : { fb_account: { owner_user_id: userId } })
+      },
+      select: { id: true, name: true, token_status: true }
+    });
+
+    if (pages.length === 0) {
+      throw new BadRequestException('Không tìm thấy Fanpage hợp lệ');
+    }
+
+    const matchedIds = pages.map((p) => p.id);
+
+    await this.prisma.ztteam_pages.updateMany({
+      where: { id: { in: matchedIds } },
+      data: { auto_publish_enabled: autoPublishEnabled }
+    });
+
+    /** Nếu người dùng bật lại tự động đăng, khôi phục token_status checkpoint_required về active */
+    if (autoPublishEnabled) {
+      const checkpointIds = pages
+        .filter((p) => p.token_status === 'checkpoint_required')
+        .map((p) => p.id);
+      if (checkpointIds.length > 0) {
+        await this.prisma.ztteam_pages.updateMany({
+          where: { id: { in: checkpointIds } },
+          data: { token_status: 'active' }
+        });
+      }
+    }
+
+    return {
+      success: true,
+      updatedCount: pages.length,
+      autoPublishEnabled,
+      message: autoPublishEnabled
+        ? `Đã BẬT tự động đăng cho ${pages.length} Fanpage!`
+        : `Đã TẮT tự động đăng cho ${pages.length} Fanpage!`
+    };
+  }
+
 
   async ztteam_testPost(pageId: string, userId: string, message: string) {
     const isAdmin = await this.ztteam_checkIsAdmin(userId);

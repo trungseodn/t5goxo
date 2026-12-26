@@ -44,7 +44,7 @@ const MiniSparkline = React.memo(({ data, strokeColor, fillColor, id }: { data: 
 });
 
 /** Component FanpageCard chuẩn Grid Card tích hợp 3 biểu đồ xu hướng sparkline mini siêu nhẹ */
-const FanpageCard = React.memo(function FanpageCard({ page, isExpired, testingPageId, handleTestPost, handleToggleActive, isSelected, onToggleSelect, index = 0 }: any) {
+const FanpageCard = React.memo(function FanpageCard({ page, isExpired, testingPageId, handleTestPost, handleToggleActive, handleToggleAutoPublish, isSelected, onToggleSelect, index = 0 }: any) {
   const navigate = useNavigate();
   const { ztteam_getPageReport, ztteam_deletePage } = useZTTeamFacebookStore();
   const { ztteam_showToast, ztteam_showConfirm } = useUIStore();
@@ -331,13 +331,29 @@ const FanpageCard = React.memo(function FanpageCard({ page, isExpired, testingPa
         {/** Badges Cấu hình Auto & Template */}
         <div className="flex flex-wrap items-center gap-2">
           {page.autoPublishEnabled !== false ? (
-            <span className="px-2.5 py-1 bg-emerald-500/10 text-emerald-400 rounded-full text-[10px] font-extrabold flex items-center gap-1">
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                if (handleToggleAutoPublish) handleToggleAutoPublish(page, false);
+              }}
+              title="Bấm để TẮT tự động đăng cho Fanpage này"
+              className="px-2.5 py-1 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-400 rounded-full text-[10px] font-extrabold flex items-center gap-1 transition-colors cursor-pointer"
+            >
               <span className="material-symbols-outlined text-[13px]">play_circle</span> ĐĂNG: BẬT
-            </span>
+            </button>
           ) : (
-            <span className="px-2.5 py-1 bg-red-500/10 text-red-400 rounded-full text-[10px] font-extrabold flex items-center gap-1">
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                if (handleToggleAutoPublish) handleToggleAutoPublish(page, true);
+              }}
+              title="Bấm để BẬT lại tự động đăng cho Fanpage này"
+              className="px-2.5 py-1 bg-red-500/10 hover:bg-red-500/20 text-red-400 rounded-full text-[10px] font-extrabold flex items-center gap-1 transition-colors cursor-pointer"
+            >
               <span className="material-symbols-outlined text-[13px]">pause_circle</span> ĐĂNG: TẮT
-            </span>
+            </button>
           )}
 
           {sourcesCount > 0 ? (
@@ -609,10 +625,12 @@ export default function FacebookPages() {
   const [filterOwner, setFilterOwner] = useState('');
   const [filterBusiness, setFilterBusiness] = useState('');
   const [filterTag, setFilterTag] = useState('');
+  const [filterPublishStatus, setFilterPublishStatus] = useState<'' | 'on' | 'off'>('');
   const [filterSearch, setFilterSearch] = useState('');
 
   /** State quản lý chọn hàng loạt */
   const [selectedPageIds, setSelectedPageIds] = useState<string[]>([]);
+  const [isSubmittingBulkPublish, setIsSubmittingBulkPublish] = useState(false);
   const { sites, ztteam_fetchSites, ztteam_fetchCategories } = useWordpressStore();
 
   /** State Modal Gán Nguồn Hàng Loạt */
@@ -674,6 +692,8 @@ export default function FacebookPages() {
     if (filterOwner && p.ownerName !== filterOwner) match = false;
     if (filterBusiness && p.businessName !== filterBusiness) match = false;
     if (filterTag && (!p.tags || !p.tags.includes(filterTag))) match = false;
+    if (filterPublishStatus === 'on' && p.autoPublishEnabled === false) match = false;
+    if (filterPublishStatus === 'off' && p.autoPublishEnabled !== false) match = false;
     if (filterSearch && filterSearch.trim().length > 0) {
       const q = filterSearch.toLowerCase().trim();
       const nameMatch = (p.name || '').toLowerCase().includes(q);
@@ -719,6 +739,85 @@ export default function FacebookPages() {
     const ownerIds = ownerPages.map(p => p.id);
     setSelectedPageIds(prev => Array.from(new Set([...prev, ...ownerIds])));
     ztteam_showToast(`Đã chọn toàn bộ ${ownerIds.length} Page thuộc Nick "${ownerName}"`, 'info');
+  };
+
+  /** Tắt / Bật Tự Động Đăng Hàng Loạt (Không ghi đè lịch đăng hay cấu hình khác) */
+  const handleBulkToggleAutoPublish = async (autoPublishEnabled: boolean) => {
+    const targetIds = selectedPageIds.length > 0
+      ? selectedPageIds
+      : currentTabPages.map(p => p.id);
+
+    if (targetIds.length === 0) {
+      ztteam_showToast('Không có Fanpage nào để thao tác', 'error');
+      return;
+    }
+
+    const scopeLabel = selectedPageIds.length > 0
+      ? `${targetIds.length} Fanpage đang chọn`
+      : filterBusiness
+        ? `toàn bộ ${targetIds.length} Fanpage thuộc BM "${filterBusiness}"`
+        : filterOwner
+          ? `toàn bộ ${targetIds.length} Fanpage thuộc Nick "${filterOwner}"`
+          : `toàn bộ ${targetIds.length} Fanpage đang hiển thị`;
+
+    const confirmed = await ztteam_showConfirm(
+      autoPublishEnabled ? 'Bật Đăng Hàng Loạt' : 'Tắt Đăng Hàng Loạt',
+      autoPublishEnabled
+        ? `Bạn có chắc muốn BẬT tự động đăng cho ${scopeLabel}? Toàn bộ lịch đăng, nguồn cào và mẫu video hiện tại được giữ nguyên.`
+        : `Bạn có chắc muốn TẮT tự động đăng cho ${scopeLabel}? Các bài trong hàng đợi sẽ tạm dừng xuất bản lên Facebook, lịch đăng và cấu hình vẫn được giữ nguyên.`
+    );
+    if (!confirmed) return;
+
+    try {
+      setIsSubmittingBulkPublish(true);
+      const resolvedPageIds = targetIds.map(selId => {
+        const found = pages.find(p => p.id === selId || (p as any).internalId === selId);
+        return (found as any)?.internalId || selId;
+      });
+      const res = await api.post('/facebook/pages/bulk-toggle-publish', {
+        pageIds: resolvedPageIds,
+        autoPublishEnabled,
+      });
+      if (res.data?.success) {
+        ztteam_showToast(
+          res.data.message || (autoPublishEnabled ? `Đã BẬT tự động đăng cho ${targetIds.length} Fanpage` : `Đã TẮT tự động đăng cho ${targetIds.length} Fanpage`),
+          'success'
+        );
+        await ztteam_fetchPagesFromDB();
+      }
+    } catch (err: any) {
+      ztteam_showToast(err.response?.data?.message || err.message || 'Lỗi khi cập nhật trạng thái đăng hàng loạt', 'error');
+    } finally {
+      setIsSubmittingBulkPublish(false);
+    }
+  };
+
+  /** Tắt / Bật nhanh tự động đăng trên 1 Fanpage trực tiếp từ Card */
+  const handleSingleToggleAutoPublish = async (page: any, autoPublishEnabled: boolean) => {
+    const confirmed = await ztteam_showConfirm(
+      autoPublishEnabled ? 'Bật Tự Động Đăng' : 'Tắt Tự Động Đăng',
+      autoPublishEnabled
+        ? `Bật lại tự động đăng cho Fanpage "${page.name}"?`
+        : `Tạm tắt tự động đăng cho Fanpage "${page.name}"? (Lịch đăng và hàng đợi vẫn được giữ nguyên)`
+    );
+    if (!confirmed) return;
+
+    try {
+      const targetId = page.internalId || page.id;
+      const res = await api.post('/facebook/pages/bulk-toggle-publish', {
+        pageIds: [targetId],
+        autoPublishEnabled,
+      });
+      if (res.data?.success) {
+        ztteam_showToast(
+          autoPublishEnabled ? `Đã BẬT tự động đăng cho "${page.name}"` : `Đã TẮT tự động đăng cho "${page.name}"`,
+          'success'
+        );
+        await ztteam_fetchPagesFromDB();
+      }
+    } catch (err: any) {
+      ztteam_showToast(err.response?.data?.message || err.message || 'Lỗi cập nhật trạng thái đăng', 'error');
+    }
   };
 
   /** Tự động tải danh mục khi đổi Website WordPress trong Modal gán nguồn */
@@ -1330,6 +1429,16 @@ export default function FacebookPages() {
                 className="flex-1 sm:w-40"
               />
             )}
+            <CustomDropdown
+              value={filterPublishStatus}
+              onChange={(val) => setFilterPublishStatus(val as '' | 'on' | 'off')}
+              options={[
+                { value: '', label: 'Tất cả trạng thái đăng' },
+                { value: 'on', label: 'Đang BẬT đăng' },
+                { value: 'off', label: 'Đang TẮT đăng' },
+              ]}
+              className="flex-1 sm:w-44"
+            />
             <button onClick={() => ztteam_fetchPagesFromDB()} disabled={isLoading} className="px-3 py-2 rounded-full bg-fb-surface-hover text-fb-text-muted hover:text-fb-text text-xs font-medium flex items-center justify-center gap-1.5 disabled:opacity-50 transition-colors shrink-0">
               <span className={`material-symbols-outlined text-base shrink-0 ${isLoading ? 'animate-spin' : ''}`}>refresh</span>
             </button>
@@ -1374,7 +1483,31 @@ export default function FacebookPages() {
             )}
 
             {/** Phím tắt Thao Tác Hàng Loạt Nhanh */}
-            <div className="flex items-center gap-1.5 pl-1 border-l border-slate-700/60">
+            <div className="flex flex-wrap items-center gap-1.5 pl-1 border-l border-slate-700/60">
+              <button
+                onClick={() => handleBulkToggleAutoPublish(false)}
+                disabled={isSubmittingBulkPublish}
+                className="px-3 py-1 rounded-lg bg-red-600/20 hover:bg-red-600/30 text-red-300 font-bold flex items-center gap-1.5 transition-colors border border-red-500/40 disabled:opacity-50"
+                title="Tắt tự động đăng hàng loạt cho các Page đã chọn hoặc toàn bộ Page đang hiển thị (giữ nguyên lịch đăng & nguồn cào)"
+              >
+                <span className={`material-symbols-outlined text-sm ${isSubmittingBulkPublish ? 'animate-spin' : ''}`}>
+                  {isSubmittingBulkPublish ? 'sync' : 'pause_circle'}
+                </span>
+                <span>Tắt Đăng Hàng Loạt</span>
+              </button>
+
+              <button
+                onClick={() => handleBulkToggleAutoPublish(true)}
+                disabled={isSubmittingBulkPublish}
+                className="px-3 py-1 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-300 font-bold flex items-center gap-1.5 transition-colors border border-emerald-500/40 disabled:opacity-50"
+                title="Bật lại tự động đăng hàng loạt cho các Page đã chọn hoặc toàn bộ Page đang hiển thị (giữ nguyên lịch đăng & nguồn cào)"
+              >
+                <span className={`material-symbols-outlined text-sm ${isSubmittingBulkPublish ? 'animate-spin' : ''}`}>
+                  {isSubmittingBulkPublish ? 'sync' : 'play_circle'}
+                </span>
+                <span>Bật Đăng Hàng Loạt</span>
+              </button>
+
               <button
                 onClick={() => {
                   if (selectedPageIds.length === 0) {
@@ -1487,6 +1620,7 @@ export default function FacebookPages() {
                   testingPageId={testingPageId}
                   handleTestPost={handleTestPost}
                   handleToggleActive={handleTogglePageActive}
+                  handleToggleAutoPublish={handleSingleToggleAutoPublish}
                   isSelected={selectedPageIds.includes(page.id)}
                   onToggleSelect={handleToggleSelectPage}
                 />
@@ -1609,7 +1743,7 @@ export default function FacebookPages() {
 
       {/** FLOATING BULK ACTION BAR KHI CÓ CHỌN PAGE */}
       {selectedPageIds.length > 0 && (
-        <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-40 bg-slate-900/95 backdrop-blur-xl border border-slate-700/80 shadow-2xl rounded-2xl px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 sm:gap-5 max-w-[95vw] sm:max-w-2xl animate-in fade-in slide-in-from-bottom-4 duration-200">
+        <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-40 bg-slate-900/95 backdrop-blur-xl border border-slate-700/80 shadow-2xl rounded-2xl px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 sm:gap-5 max-w-[95vw] sm:max-w-5xl animate-in fade-in slide-in-from-bottom-4 duration-200">
           <div className="flex items-center gap-2 pr-2 border-r border-slate-700/60 shrink-0">
             <span className="w-7 h-7 rounded-xl bg-gradient-to-br from-fb-blue to-cyan-500 text-white text-xs font-black flex items-center justify-center shadow-md shadow-blue-500/20">
               {selectedPageIds.length}
@@ -1620,6 +1754,28 @@ export default function FacebookPages() {
           </div>
 
           <div className="flex items-center gap-2 flex-wrap">
+            <button
+              onClick={() => handleBulkToggleAutoPublish(false)}
+              disabled={isSubmittingBulkPublish}
+              className="px-4 py-2 bg-red-600 hover:bg-red-500 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-md shadow-red-500/20 active:scale-95 transition-all disabled:opacity-50"
+            >
+              <span className={`material-symbols-outlined text-base ${isSubmittingBulkPublish ? 'animate-spin' : ''}`}>
+                {isSubmittingBulkPublish ? 'sync' : 'pause_circle'}
+              </span>
+              <span>Tắt Đăng</span>
+            </button>
+
+            <button
+              onClick={() => handleBulkToggleAutoPublish(true)}
+              disabled={isSubmittingBulkPublish}
+              className="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-md shadow-emerald-500/20 active:scale-95 transition-all disabled:opacity-50"
+            >
+              <span className={`material-symbols-outlined text-base ${isSubmittingBulkPublish ? 'animate-spin' : ''}`}>
+                {isSubmittingBulkPublish ? 'sync' : 'play_circle'}
+              </span>
+              <span>Bật Đăng</span>
+            </button>
+
             <button
               onClick={() => setIsBulkSourceModalOpen(true)}
               className="px-4 py-2 bg-gradient-to-r from-blue-600 to-cyan-600 hover:opacity-90 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-md shadow-blue-500/20 active:scale-95 transition-all"

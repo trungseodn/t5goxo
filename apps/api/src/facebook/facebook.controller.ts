@@ -74,6 +74,14 @@ export class ZTTeamFacebookController {
     return this.facebookService.ztteam_bulkApplySchedule(req.user.sub, body);
   }
 
+  @Post('pages/bulk-toggle-publish')
+  ztteam_bulkToggleAutoPublish(
+    @Body() body: { pageIds: string[]; autoPublishEnabled: boolean },
+    @Request() req: any
+  ) {
+    return this.facebookService.ztteam_bulkToggleAutoPublish(req.user.sub, body);
+  }
+
   @Post('pages/:pageId/test-post')
   ztteam_testPost(@Param('pageId') pageId: string, @Body() body: { message: string }, @Request() req: any) {
     return this.facebookService.ztteam_testPost(pageId, req.user.sub, body.message);
